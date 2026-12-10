@@ -69,7 +69,7 @@ function extraerJSON(texto) {
 }
 
 app.get('/', (req, res) => {
-  res.json({ status: 'ok', service: 'Farm Brokers Tasacion API v72 (fix: un rol ausente del catastro CIREN ya no se rotula como NO AGRICOLA)', simpleapi: !!SIMPLEAPI_KEY });
+  res.json({ status: 'ok', service: 'Farm Brokers Tasacion API v73 (fix: O Higgins usa la capa CIREN 14)', simpleapi: !!SIMPLEAPI_KEY });
 });
 
 // ── RESPALDO DE TASACIONES EN DISCO PERSISTENTE ─────────────────────────────
@@ -1015,7 +1015,7 @@ const CIREN_BASE = 'https://esri.ciren.cl/server/rest/services';
 const CAPAS_REGION = [
   { id: 0, kw: ['ARICA'] }, { id: 1, kw: ['TARAPAC'] }, { id: 2, kw: ['ATACAMA'] },
   { id: 3, kw: ['COQUIMBO'] }, { id: 4, kw: ['VALPARA'] }, { id: 5, kw: ['METROPOLITANA'] },
-  { id: 6, kw: ['HIGGINS', 'LIBERTADOR'] }, { id: 7, kw: ['MAULE'] }, { id: 8, kw: ['UBLE'] },
+  { id: 14, kw: ['HIGGINS', 'LIBERTADOR'] } /* CIREN reemplazó la capa 6 por la 14 (O'Higgins, CIREN 2026) en dic-2026 */, { id: 7, kw: ['MAULE'] }, { id: 8, kw: ['UBLE'] },
   { id: 9, kw: ['BIOB'] }, { id: 10, kw: ['ARAUCAN'] }, { id: 11, kw: ['RIOS', 'RÍOS'] },
   { id: 12, kw: ['LAGOS'] }, { id: 13, kw: ['AYS'] }
 ];
@@ -1071,7 +1071,13 @@ const manejadorSuelos = async (req, res) => {
     const urlPredio = CIREN_BASE + '/IDEMINAGRI/PROPIEDADES_RURALES/MapServer/' + capa.id +
       '/query?where=' + where + '&outFields=*&returnGeometry=true&outSR=4326&f=geojson';
     const rp = await fetch(urlPredio);
-    const gj = await rp.json();
+    const txtPredio = await rp.text();
+    let gj;
+    try { gj = JSON.parse(txtPredio); }
+    catch (e) {
+      debug.push({ paso:'predio', url: urlPredio, status: rp.status, error: 'CIREN no respondio con datos (' + txtPredio.slice(0, 80).replace(/\s+/g, ' ') + ')' });
+      return res.json({ ok:false, mensaje:'CIREN no entrego el poligono del predio (capa ' + capa.id + ', respuesta ' + rp.status + '). Puede ser una caida momentanea de CIREN: intenta de nuevo en unos minutos.', debug });
+    }
     debug.push({ paso:'predio', url: urlPredio, status: rp.status, features: (gj.features||[]).length });
 
     if (!gj.features || !gj.features.length) {
