@@ -69,7 +69,7 @@ function extraerJSON(texto) {
 }
 
 app.get('/', (req, res) => {
-  res.json({ status: 'ok', service: 'Farm Brokers Tasacion API v73 (fix: O Higgins usa la capa CIREN 14)', simpleapi: !!SIMPLEAPI_KEY });
+  res.json({ status: 'ok', service: 'Farm Brokers Tasacion API v74 (catastro minero Sernageomin)', simpleapi: !!SIMPLEAPI_KEY });
 });
 
 // ── RESPALDO DE TASACIONES EN DISCO PERSISTENTE ─────────────────────────────
@@ -297,6 +297,7 @@ ALTITUD: ${datos.altitud || "no informada"} m.s.n.m. | DATOS CLIMATICOS MEDIDOS:
 USO ACTUAL DEL SUELO (CONAF): ${datos.usosResumen || "sin datos"}
 INSTRUCCIONES DEL TASADOR PARA LAS CONCLUSIONES: ${datos.guiaConclusion || "ninguna"}
 ZONA DE ESCASEZ HIDRICA: ${datos.escasezTxt || "sin decreto vigente detectado"}
+CONCESIONES MINERAS SOBRE EL PREDIO (Sernageomin): ${datos.catastroMineroTxt || "no consultado"}
 
 Responde UNICAMENTE con un objeto JSON valido (sin markdown, sin bloques de codigo, sin texto antes ni despues), con exactamente estos 10 campos de texto:
 - resumen: 2-3 oraciones breves describiendo el predio, ubicacion y uso actual. Si son varios roles, describe el predio como una unidad compuesta por esos paños
@@ -2401,6 +2402,60 @@ app.get('/mapa-satelital', async (req, res) => {
 
 // ──────── ESCASEZ HIDRICA: decretos vigentes segun pagina oficial DGA ────────
 const cacheEscasez = { t: 0, decretos: null };
+// ── Catastro minero (Sernageomin) ─────────────────────────────────────────────
+// Concesiones mineras CONSTITUIDAS o EN TRAMITE que tocan el poligono del predio.
+// Fuente oficial: Sernageomin, Departamento de Propiedad Minera — servicio
+// "Propiedad Minera Nacional – Chile (WGS84)", capa WGS84_Concesion.
+// La ubicacion de las concesiones es referencial (Sernageomin las reproyecta desde PSAD56/SAD69).
+const SNGM_CONCESIONES = 'https://arcgisawa.sernageomin.cl/server/rest/services/VIEW_WGS84/FeatureServer/2/query';
+const anilloCerrado = r => { const a = r.slice(); const f = a[0], l = a[a.length - 1]; if (f[0] !== l[0] || f[1] !== l[1]) a.push(f); return a; };
+const anillosDe = g => !g ? [] : g.type === 'Polygon' ? g.coordinates : g.type === 'MultiPolygon' ? g.coordinates.flat() : g.type === 'Feature' ? anillosDe(g.geometry) : [];
+app.post('/catastro-minero', async (req, res) => {
+  const geos = (req.body && Array.isArray(req.body.geos)) ? req.body.geos.filter(Boolean) : [];
+  if (!geos.length) return res.status(400).json({ ok: false, error: 'Falta el poligono del predio' });
+  try {
+    // Poligono del predio (union de todos los roles) para medir la superficie afectada
+    const polis = geos.map(g => (g.type === 'Feature' ? g.geometry : g)).filter(g => g && (g.type === 'Polygon' || g.type === 'MultiPolygon')).map(g => turf.feature(g));
+    if (!polis.length) return res.status(400).json({ ok: false, error: 'Geometria del predio no valida' });
+    let predio = polis[0];
+    for (let i = 1; i < polis.length; i++) { try { predio = turf.union(turf.featureCollection([predio, polis[i]])) || predio; } catch (e) {} }
+    const haPredio = turf.area(predio) / 10000;
+    // Consulta a Sernageomin con el poligono real del predio
+    const rings = anillosDe(predio.geometry).map(anilloCerrado);
+    const esri = JSON.stringify({ rings, spatialReference: { wkid: 4326 } });
+    const campos = 'NUMERO_ROL,DV_ROL,NOMBRE,HECTAREAS,TIPO_CONCESION,SITUACION_CONCESION,TITULAR_NOMBRE,FECHA_VENCIMIENTO,COMUNA,ID_CONCESION';
+    const cuerpo = new URLSearchParams({ f: 'geojson', where: "SITUACION_CONCESION IN ('CONSTITUIDA','EN TRAMITE')", geometry: esri,
+      geometryType: 'esriGeometryPolygon', inSR: '4326', outSR: '4326', spatialRel: 'esriSpatialRelIntersects', outFields: campos, returnGeometry: 'true' });
+    const r = await fetch(SNGM_CONCESIONES, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: cuerpo.toString(), signal: AbortSignal.timeout(30000) });
+    const txt = await r.text();
+    let gj; try { gj = JSON.parse(txt); } catch (e) { return res.json({ ok: false, mensaje: 'Sernageomin no respondio con datos (respuesta ' + r.status + '). Intenta de nuevo en unos minutos.' }); }
+    if (gj.error) return res.json({ ok: false, mensaje: 'Sernageomin respondio con un error: ' + (gj.error.message || 'desconocido') });
+    const vistos = new Set(); const lista = []; const tramos = [];
+    for (const f of (gj.features || [])) {
+      const a = f.properties || {};
+      const id = a.ID_CONCESION || (a.NUMERO_ROL + '-' + a.DV_ROL);
+      if (vistos.has(id)) continue; vistos.add(id);
+      let haSobre = 0;
+      try { const inter = turf.intersect(turf.featureCollection([predio, turf.feature(f.geometry)])); if (inter) { haSobre = turf.area(inter) / 10000; tramos.push(inter); } } catch (e) {}
+      if (haSobre < 0.01) continue; // solo roza el borde: no afecta el predio
+      lista.push({ rol: String(a.NUMERO_ROL || '') + (a.DV_ROL ? '-' + a.DV_ROL : ''), nombre: a.NOMBRE || '', tipo: a.TIPO_CONCESION || '',
+        situacion: a.SITUACION_CONCESION || '', titular: a.TITULAR_NOMBRE || '', vence: a.FECHA_VENCIMIENTO || '', haConcesion: a.HECTAREAS || null,
+        haSobrePredio: Math.round(haSobre * 100) / 100, pctPredio: haPredio ? Math.round(haSobre / haPredio * 1000) / 10 : null });
+    }
+    // Superficie del predio cubierta por al menos una concesion (sin contar dos veces las superpuestas)
+    let haAfectadas = 0;
+    if (tramos.length) { try { let u = tramos[0]; for (let i = 1; i < tramos.length; i++) u = turf.union(turf.featureCollection([u, tramos[i]])) || u; haAfectadas = turf.area(u) / 10000; } catch (e) { haAfectadas = Math.min(haPredio, lista.reduce((s, c) => s + c.haSobrePredio, 0)); } }
+    lista.sort((x, y) => y.haSobrePredio - x.haSobrePredio);
+    res.json({ ok: true, concesiones: lista, haPredio: Math.round(haPredio * 100) / 100, haAfectadas: Math.round(haAfectadas * 100) / 100,
+      pctAfectado: haPredio ? Math.round(haAfectadas / haPredio * 1000) / 10 : 0,
+      consultado: new Date().toLocaleDateString('sv-SE', { timeZone: 'America/Santiago' }),
+      fuente: 'Sernageomin, Departamento de Propiedad Minera — Catastro de Concesiones Mineras (servicio Propiedad Minera Nacional WGS84). Ubicacion referencial.' });
+  } catch (err) {
+    console.error('Error /catastro-minero:', err.message);
+    res.json({ ok: false, mensaje: 'No se pudo consultar el catastro minero de Sernageomin: ' + err.message });
+  }
+});
+
 app.get('/escasez', async (req, res) => {
   const { comuna = '', provincia = '', region = '' } = req.query || {};
   try {
