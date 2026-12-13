@@ -18,6 +18,8 @@ app.use(require('./crm.cjs').cortos); // links cortos de fichas: fichas.farmbrok
 const ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
 const SIMPLEAPI_KEY = process.env.SIMPLEAPI_KEY;
 const SIMPLEAPI_URL = process.env.SIMPLEAPI_URL; // opcional: fija la ruta exacta
+// API Gateway (apigateway.cl): catastro SII con los datos de inscripcion en el Conservador (fojas, numero, ano)
+const APIGATEWAY_TOKEN = process.env.APIGATEWAY_TOKEN;
 const PORT = process.env.PORT || 3000;
 
 if (!ANTHROPIC_API_KEY) console.error('ERROR: Falta ANTHROPIC_API_KEY');
@@ -69,7 +71,7 @@ function extraerJSON(texto) {
 }
 
 app.get('/', (req, res) => {
-  res.json({ status: 'ok', service: 'Farm Brokers Tasacion API v74 (catastro minero Sernageomin)', simpleapi: !!SIMPLEAPI_KEY });
+  res.json({ status: 'ok', service: 'Farm Brokers Tasacion API v75 (inscripcion CBR via SII)', simpleapi: !!SIMPLEAPI_KEY });
 });
 
 // ── RESPALDO DE TASACIONES EN DISCO PERSISTENTE ─────────────────────────────
@@ -999,6 +1001,29 @@ app.post('/buscar-rol', async (req, res) => {
   if (vacio) {
     debug.push({ label: 'RESPUESTA-COMPLETA (enviar a Claude para mapear campos)', respuesta: cand });
     return res.json({ ok: false, mensaje: 'El rol se encontro, pero los nombres de campos son distintos. Envia el detalle a Claude.', debug });
+  }
+
+  // ── Inscripcion en el Conservador segun el catastro del SII (API Gateway) ──
+  const idComunaSII = cand && (cand.IdComuna || cand.idComuna);
+  if (APIGATEWAY_TOKEN && idComunaSII && manzana && predio) {
+    try {
+      const urlAG = 'https://app.apigateway.cl/api/v2/sii/bienes_raices/propiedades/rol/' + encodeURIComponent(idComunaSII) + '/' + encodeURIComponent(manzana) + '/' + encodeURIComponent(predio);
+      const rAG = await fetch(urlAG, { headers: { 'Authorization': 'Token ' + APIGATEWAY_TOKEN, 'Accept': 'application/json' }, signal: AbortSignal.timeout(25000) });
+      const tAG = await rAG.text();
+      console.log('API Gateway rol', idComunaSII, manzana + '-' + predio, '->', rAG.status, tAG.substring(0, 800));
+      let jAG = null; try { jAG = JSON.parse(tAG); } catch (e) {}
+      // La respuesta puede venir directa, dentro de "data"/"propiedad" o como lista (un rol con varios propietarios)
+      const lista = !jAG ? [] : Array.isArray(jAG) ? jAG : Array.isArray(jAG.data) ? jAG.data : Array.isArray(jAG.propiedades) ? jAG.propiedades : [jAG.data || jAG.propiedad || jAG];
+      const conIns = lista.filter(x => x && (x.fojas || x.numero || x.anno || x.fechaInscripcion));
+      if (rAG.ok && conIns.length) {
+        const x = conIns[0];
+        datosMap.inscripcion = { fojas: x.fojas || '', numero: x.numero || '', anno: x.anno || '', fechaInscripcion: x.fechaInscripcion || '',
+          rutPropietario: x.rutPropietario || '', porcentajeDerecho: x.porcentajeDerecho ?? '', supTerreno: x.supTerreno ?? '',
+          otros: conIns.slice(1).map(o => ({ fojas: o.fojas || '', numero: o.numero || '', anno: o.anno || '', rutPropietario: o.rutPropietario || '', porcentajeDerecho: o.porcentajeDerecho ?? '' })),
+          fuente: 'Catastro de Bienes Raices del SII (via API Gateway)' };
+        debug.push({ label: 'inscripcion-CBR', ok: true });
+      } else debug.push({ label: 'inscripcion-CBR', ok: false, status: rAG.status, snippet: tAG.substring(0, 300) });
+    } catch (e) { debug.push({ label: 'inscripcion-CBR', ok: false, error: e.message }); }
   }
 
   const respuestaOk = { ok: true, datos: datosMap, raw: cand, debug };
