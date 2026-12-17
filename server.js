@@ -71,7 +71,7 @@ function extraerJSON(texto) {
 }
 
 app.get('/', (req, res) => {
-  res.json({ status: 'ok', service: 'Farm Brokers Tasacion API v76 (corte SIT Rural + aviso cupo SII)', simpleapi: !!SIMPLEAPI_KEY });
+  res.json({ status: 'ok', service: 'Farm Brokers Tasacion API v77 (ritmo de consultas SII)', simpleapi: !!SIMPLEAPI_KEY });
 });
 
 // ── RESPALDO DE TASACIONES EN DISCO PERSISTENTE ─────────────────────────────
@@ -887,6 +887,40 @@ Si encontrado es false, deja "ofertas" como un array vacío.`;
 const cacheComunas = { lista: null };
 const cacheBusquedas = {}; // resultados de buscar-rol por rol+comuna (24 h) para ahorrar cuota SimpleAPI
 
+// SimpleAPI Mapas acepta 1 consulta por segundo y 5 por minuto (documentacion.simpleapi.cl).
+// Todas las busquedas pasan por esta fila, que espera su turno en vez de chocar con el limite (error 429).
+const MENSAJE_429 = 'SimpleAPI (el servicio que consulta el SII) esta limitando las consultas en este momento (acepta 5 por minuto). Espera 1 o 2 minutos y aprieta el boton una sola vez. Mientras, puedes completar el avaluo y la superficie con el certificado de avaluo del SII.';
+const ultimo429 = (debug) => debug.length > 0 && debug[debug.length - 1].status === 429;
+const turnosSimple = []; // hora de las ultimas consultas
+let filaSimple = Promise.resolve();
+function turnoSimpleAPI() {
+  const t = filaSimple.then(async () => {
+    for (;;) {
+      const ahora = Date.now();
+      while (turnosSimple.length && ahora - turnosSimple[0] > 61000) turnosSimple.shift();
+      const porMinuto = turnosSimple.length >= 5 ? turnosSimple[0] + 61000 - ahora : 0;
+      const porSegundo = turnosSimple.length ? turnosSimple[turnosSimple.length - 1] + 1200 - ahora : 0;
+      const espera = Math.max(porMinuto, porSegundo);
+      if (espera <= 0) break;
+      await esperar(espera);
+    }
+    turnosSimple.push(Date.now());
+  });
+  filaSimple = t.catch(() => {});
+  return t;
+}
+async function consultarSimpleAPI(url, opts, debug, label) {
+  for (let i = 0; ; i++) {
+    await turnoSimpleAPI();
+    const r = await intentar(url, opts, debug, label + (i ? ' (tras esperar)' : ''));
+    const d = debug[debug.length - 1] || {};
+    if (d.status !== 200) console.warn('[SimpleAPI]', label, '->', d.status || d.error, String(d.snippet || '').substring(0, 400));
+    // La otra plataforma usa la misma clave, asi que el limite puede llegar igual: se espera una vez y se reintenta
+    if (d.status === 429 && i === 0) { await esperar(30000); continue; }
+    return r;
+  }
+}
+
 app.post('/buscar-rol', async (req, res) => {
   const { rol, comuna } = req.body || {};
   if (!rol || !comuna) return res.status(400).json({ ok: false, error: 'Faltan rol y comuna' });
@@ -928,12 +962,9 @@ app.post('/buscar-rol', async (req, res) => {
   // Reintentamos hasta 3 veces con pausa (respetando el limite de 5 consultas/min).
   const bodyDirecto = JSON.stringify({ comuna: comunaLimpia, manzana, predio });
   for (let intento = 1; intento <= 2 && !resultado; intento++) {
-    const r = await intentar(URL, { method: 'POST', headers, body: bodyDirecto }, debug, 'POST directo (intento ' + intento + ')');
+    const r = await consultarSimpleAPI(URL, { method: 'POST', headers, body: bodyDirecto }, debug, 'POST directo (intento ' + intento + ')');
     if (r && r.__status === 200) { resultado = r; break; }
-    if (debug.length && debug[debug.length - 1].status === 429) {
-      console.warn('[SimpleAPI 429]', String(debug[debug.length - 1].snippet || '').substring(0, 300));
-      return res.json({ ok: false, mensaje: 'SimpleAPI (el servicio que consulta el SII) rechazo la busqueda porque se alcanzo el limite de consultas de la cuenta. Si se acabo el cupo del mes, vuelve el dia 1 o al subir de plan en simpleapi.cl. Mientras, completa el avaluo y la superficie con el certificado de avaluo del SII.', debug });
-    }
+    if (ultimo429(debug)) return res.json({ ok: false, mensaje: MENSAJE_429, debug });
     if (r && Array.isArray(r.data) && r.data.some(x => x.Comuna || x.comuna)) {
       listaComunas = r.data; cacheComunas.lista = listaComunas;
       break; // nos devolvio alternativas de comuna: pasamos a resolverla
@@ -981,8 +1012,9 @@ app.post('/buscar-rol', async (req, res) => {
     if (comunaId !== undefined && comunaId !== null) bodies.push({ comuna: comunaId, manzana, predio });
     for (const b of bodies) {
       await sleep(2000);
-      const r = await intentar(URL, { method: 'POST', headers, body: JSON.stringify(b) }, debug, 'POST ' + JSON.stringify(b));
+      const r = await consultarSimpleAPI(URL, { method: 'POST', headers, body: JSON.stringify(b) }, debug, 'POST ' + JSON.stringify(b));
       if (r && r.__status === 200) { resultado = r; if (corregidoDe) resultado.__comunaCorregida = comunaNombre; break; }
+      if (ultimo429(debug)) return res.json({ ok: false, mensaje: MENSAJE_429, debug });
     }
   }
 
