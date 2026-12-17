@@ -71,7 +71,7 @@ function extraerJSON(texto) {
 }
 
 app.get('/', (req, res) => {
-  res.json({ status: 'ok', service: 'Farm Brokers Tasacion API v77 (ritmo de consultas SII)', simpleapi: !!SIMPLEAPI_KEY });
+  res.json({ status: 'ok', service: 'Farm Brokers Tasacion API v78 (aviso falla SimpleAPI)', simpleapi: !!SIMPLEAPI_KEY });
 });
 
 // ── RESPALDO DE TASACIONES EN DISCO PERSISTENTE ─────────────────────────────
@@ -891,6 +891,8 @@ const cacheBusquedas = {}; // resultados de buscar-rol por rol+comuna (24 h) par
 // Todas las busquedas pasan por esta fila, que espera su turno en vez de chocar con el limite (error 429).
 const MENSAJE_429 = 'SimpleAPI (el servicio que consulta el SII) esta limitando las consultas en este momento (acepta 5 por minuto). Espera 1 o 2 minutos y aprieta el boton una sola vez. Mientras, puedes completar el avaluo y la superficie con el certificado de avaluo del SII.';
 const ultimo429 = (debug) => debug.length > 0 && debug[debug.length - 1].status === 429;
+// SimpleAPI responde, pero no logra conectarse con el SII (o no contesta): la falla es de ese servicio
+const sinConexionSII = (debug) => { const d = debug[debug.length - 1]; return !!d && d.status !== 200 && (!!d.error || /ssl connection|inner exception|timed? ?out|connection (refused|reset|was)/i.test(d.snippet || '')); };
 const turnosSimple = []; // hora de las ultimas consultas
 let filaSimple = Promise.resolve();
 function turnoSimpleAPI() {
@@ -973,6 +975,7 @@ app.post('/buscar-rol', async (req, res) => {
       return res.json({ ok: false, mensaje: '🔧 El servicio de SimpleAPI esta caido en este momento (su servidor muestra "Site Under Construction"). No es un problema de tu plataforma ni de tu cuota. Reintenta en un rato, o usa los botones manuales Avaluo SII / Mapa SII.', debug });
     }
     if (esErrorComunas(r)) { await sleep(4000); continue; } // transitorio: esperar y reintentar
+    if (sinConexionSII(debug)) { if (intento < 2) await sleep(4000); continue; } // SimpleAPI no alcanza al SII: un reintento
     if (r && r.__status === 401) {
       const cuerpo = JSON.stringify(r).toLowerCase();
       const esCuota = cuerpo.includes('l\u00edmite') || cuerpo.includes('limite');
@@ -1022,7 +1025,9 @@ app.post('/buscar-rol', async (req, res) => {
     const huboTransitorio = debug.some(d => (d.snippet || '').toLowerCase().includes('error al obtener comunas'));
     const mensaje = huboTransitorio
       ? 'SimpleAPI no logro consultar el SII en este momento (fallo temporal de su lado). Espera 1-2 minutos y vuelve a intentar. Si persiste, usa los botones manuales.'
-      : 'Ninguna ruta respondio con datos. Revisa el detalle.';
+      : sinConexionSII(debug)
+        ? 'SimpleAPI no logra conectarse con el SII en este momento. La falla es de ese servicio, no de tu plataforma ni de tu cupo.'
+        : 'Ninguna ruta respondio con datos. Revisa el detalle.';
     return res.json({ ok: false, mensaje, debug });
   }
 
