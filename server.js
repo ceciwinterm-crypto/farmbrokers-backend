@@ -71,7 +71,7 @@ function extraerJSON(texto) {
 }
 
 app.get('/', (req, res) => {
-  res.json({ status: 'ok', service: 'Farm Brokers Tasacion API v75 (inscripcion CBR via SII)', simpleapi: !!SIMPLEAPI_KEY });
+  res.json({ status: 'ok', service: 'Farm Brokers Tasacion API v76 (corte SIT Rural + aviso cupo SII)', simpleapi: !!SIMPLEAPI_KEY });
 });
 
 // ── RESPALDO DE TASACIONES EN DISCO PERSISTENTE ─────────────────────────────
@@ -101,6 +101,10 @@ const FUENTES = [
   ['Google Maps', /maps\.googleapis\.com/i, 20000, true],
 ];
 const fuenteDe = (u) => FUENTES.find(([, re]) => re.test(u));
+// Corte temporal: si SIT Rural no contesta a tiempo, se omite por 5 minutos en vez de esperar una y
+// otra vez (antes "Suelos Auto" podia quedar pegado varios minutos). El resto del analisis sigue igual.
+const CORTE_MS = 5 * 60 * 1000;
+const cortes = {}; // fuente -> hora hasta la que se omite
 const esperar = (ms) => new Promise((r) => setTimeout(r, ms));
 const reenviable = (b) => b == null || typeof b === 'string' || b instanceof URLSearchParams || Buffer.isBuffer(b);
 const fetchOriginal = global.fetch;
@@ -113,6 +117,10 @@ global.fetch = async function (url, opciones) {
   const f = fuenteDe(u);
   if (!f) return fetchOriginal(url, { ...o, signal: AbortSignal.timeout(o.timeoutMs || 45000) });
   const [nombre, , ms, reintentarEstado] = f;
+  if (cortes[nombre] > Date.now()) {
+    anotarFuente(nombre, 'no esta respondiendo: se omitio para no dejar la plataforma esperando. Reintenta en unos minutos');
+    throw new Error(`${nombre} no esta respondiendo (omitido por unos minutos)`);
+  }
   const intentos = reenviable(o.body) ? 2 : 1;
   let ultimoError = null;
   for (let i = 0; i < intentos; i++) {
@@ -120,10 +128,17 @@ global.fetch = async function (url, opciones) {
       const r = await fetchOriginal(url, { ...o, signal: AbortSignal.timeout(o.timeoutMs || ms) });
       const temporal = [429, 502, 503, 504].includes(r.status);
       if (!temporal || !reintentarEstado || i === intentos - 1) {
-        if (temporal || r.status >= 500) anotarFuente(nombre, `respondio con error ${r.status}`);
+        if (temporal || r.status >= 500) anotarFuente(nombre, r.status === 429 ? 'limite de consultas alcanzado (error 429)' : `respondio con error ${r.status}`);
         return r;
       }
-    } catch (e) { ultimoError = e; }
+    } catch (e) {
+      ultimoError = e;
+      if (nombre === 'SITRURAL' && /timeout|abort/i.test(String(e.name || e.message))) {
+        cortes[nombre] = Date.now() + CORTE_MS;
+        anotarFuente(nombre, 'no respondio a tiempo');
+        throw e;
+      }
+    }
     if (i < intentos - 1) await esperar(1500);
   }
   anotarFuente(nombre, ultimoError && /timeout|abort/i.test(String(ultimoError.name || ultimoError.message)) ? 'no respondio a tiempo (se reintento 1 vez)' : 'no se pudo conectar (se reintento 1 vez)');
@@ -219,7 +234,7 @@ app.post('/correlativo', (req, res) => {
 // sin que la plataforma invente ninguna equivalencia.
 // Vacia el catalogo de SIT Rural guardado en memoria (para recargarlo sin reiniciar)
 app.post('/sitrural-recargar', (req, res) => {
-  cacheSitrural.capas = null; cacheSitrural.desde = 0;
+  cacheSitrural.capas = null; cacheSitrural.desde = 0; delete cortes.SITRURAL;
   res.json({ ok: true, nota: 'Catalogo de SIT Rural vaciado: el proximo Suelos Auto lo descargara de nuevo.' });
 });
 
@@ -915,6 +930,10 @@ app.post('/buscar-rol', async (req, res) => {
   for (let intento = 1; intento <= 2 && !resultado; intento++) {
     const r = await intentar(URL, { method: 'POST', headers, body: bodyDirecto }, debug, 'POST directo (intento ' + intento + ')');
     if (r && r.__status === 200) { resultado = r; break; }
+    if (debug.length && debug[debug.length - 1].status === 429) {
+      console.warn('[SimpleAPI 429]', String(debug[debug.length - 1].snippet || '').substring(0, 300));
+      return res.json({ ok: false, mensaje: 'SimpleAPI (el servicio que consulta el SII) rechazo la busqueda porque se alcanzo el limite de consultas de la cuenta. Si se acabo el cupo del mes, vuelve el dia 1 o al subir de plan en simpleapi.cl. Mientras, completa el avaluo y la superficie con el certificado de avaluo del SII.', debug });
+    }
     if (r && Array.isArray(r.data) && r.data.some(x => x.Comuna || x.comuna)) {
       listaComunas = r.data; cacheComunas.lista = listaComunas;
       break; // nos devolvio alternativas de comuna: pasamos a resolverla
@@ -1354,7 +1373,7 @@ const manejadorSuelos = async (req, res) => {
       if (cacheVencido) {
         let capas = [], rcStatus = 0, errCap = null;
         // Hasta 3 intentos: SIT Rural responde lento o falla de forma intermitente
-        for (let intento = 1; intento <= 3 && !capas.length; intento++) {
+        for (let intento = 1; intento <= 3 && !capas.length && !(cortes.SITRURAL > Date.now()); intento++) {
           try {
             const rc = await fetch(SIT_WFS + '?service=WFS&version=1.0.0&request=GetCapabilities');
             rcStatus = rc.status;
@@ -1374,7 +1393,7 @@ const manejadorSuelos = async (req, res) => {
           cacheSitrural.capas = capas; cacheSitrural.desde = Date.now();
         } else {
           // No se guarda nada: el proximo Suelos Auto volvera a intentar.
-          debug.push({ paso:'sitrural-catalogo-fallo', intentos: 3, error: errCap,
+          debug.push({ paso:'sitrural-catalogo-fallo', error: errCap,
             nota: 'SIT Rural no entrego su catalogo de capas. Se reintentara en la proxima consulta. Si persiste, su servidor esta caido.' });
           if (cacheSitrural.capas && cacheSitrural.capas.length) capas = cacheSitrural.capas; // usar el anterior aunque este vencido
         }
