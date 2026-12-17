@@ -71,7 +71,7 @@ function extraerJSON(texto) {
 }
 
 app.get('/', (req, res) => {
-  res.json({ status: 'ok', service: 'Farm Brokers Tasacion API v79 (plantaciones SIT Rural)', simpleapi: !!SIMPLEAPI_KEY });
+  res.json({ status: 'ok', service: 'Farm Brokers Tasacion API v80 (roles nuevos)', simpleapi: !!SIMPLEAPI_KEY });
 });
 
 // ── RESPALDO DE TASACIONES EN DISCO PERSISTENTE ─────────────────────────────
@@ -1141,6 +1141,81 @@ function claseDesdeTexto(v){
   return null;
 }
 
+// Rol que no esta en el catastro de propiedades de CIREN (subdivision reciente o rol renumerado): se buscan
+// sus plantaciones POR NUMERO DE ROL en el catastro fruticola, y que poligono antiguo ocupa hoy ese lugar.
+// Nada se da por bueno: el rol antiguo se informa para que el tasador decida.
+async function rolSinCatastro({ formasRol, comuna, capa, lat, lon, debug }) {
+  const salida = { plantaciones: null, fruticolaNota: '', rolAnterior: null };
+  const enRoles = (campo) => campo + ' IN (' + formasRol.map(r => "'" + r.replace(/'/g, '') + "'").join(',') + ')';
+  const com = normU(comuna).replace(/[^A-Z ]/g, '');
+  let dibujos = [], detalle = null, fuenteF = '';
+  try { // 1) CIREN: cuarteles declarados con este rol
+    const U = CIREN_BASE + '/IDEMINAGRI/CATASTRO_FRUTICOLA/MapServer';
+    const jl = await (await fetch(U + '?f=json')).json();
+    const cF = (jl.layers || []).find(l => /PRODUCTORES FRUTICOLAS/.test(normU(l.name)) && capa.kw.some(k => normU(l.name).includes(normU(k))));
+    if (cF) {
+      const j = await (await fetch(U + '/' + cF.id + '/query?where=' + encodeURIComponent(enRoles('rolpredi') + " AND UPPER(desccomu) LIKE '%" + com + "%'") + '&outFields=*&returnGeometry=true&outSR=4326&f=geojson')).json();
+      dibujos = (j.features || []).filter(f => f && f.geometry);
+      fuenteF = cF.name.replace(/\s*\/\/\s*/g, ', ');
+    }
+    debug.push({ paso:'rol-nuevo-frutales-ciren', cuarteles: dibujos.length });
+  } catch (e) { debug.push({ paso:'rol-nuevo-frutales-ciren', error: e.message }); }
+  try { // 2) SIT Rural: los mismos cuarteles con variedad, año y arboles (no todas las comunas publican el rol)
+    const W = 'https://visor.sitrural.cl/geoserver/ows';
+    if (!cacheSitrural.capas || !cacheSitrural.capas.length) {
+      const xml = await (await fetch(W + '?service=WFS&version=1.0.0&request=GetCapabilities')).text();
+      const capas = [...xml.matchAll(/<FeatureType[^>]*>([\s\S]*?)<\/FeatureType>/g)].map(m => ({ n: (m[1].match(/<Name>([^<]+)</) || [])[1] || '', t: (m[1].match(/<Title>([^<]*)</) || [])[1] || '' })).filter(x => x.n);
+      if (capas.length) { cacheSitrural.capas = capas; cacheSitrural.desde = Date.now(); }
+    }
+    const junto = (x) => normU(x).replace(/[^A-Z0-9]/g, '');
+    const cS = (cacheSitrural.capas || []).find(x => /FRUT/i.test(x.t + ' ' + x.n) && junto(x.t + x.n).includes(junto(com)));
+    if (cS) {
+      const tx = await (await fetch(W + '?service=WFS&version=1.0.0&request=GetFeature&outputFormat=application/json&srsName=EPSG:4326&maxFeatures=500&typeName=' + encodeURIComponent(cS.n) + '&CQL_FILTER=' + encodeURIComponent(enRoles('rolpredi')))).text();
+      const j = tx.trim()[0] === '{' ? JSON.parse(tx) : null;
+      detalle = j && Array.isArray(j.features) && j.features.length ? j.features.filter(f => f && f.geometry) : null;
+      debug.push({ paso:'rol-nuevo-frutales-sitrural', capa: cS.t, cuarteles: detalle ? detalle.length : 0, publicaRol: !!j });
+      if (detalle) fuenteF = 'SIT Rural, ' + cS.t;
+    }
+  } catch (e) { debug.push({ paso:'rol-nuevo-frutales-sitrural', error: e.message }); }
+
+  const usar = detalle || dibujos;
+  if (usar.length) {
+    const val = (f, rx) => { const q = f.properties || {}; const k = Object.keys(q).filter(x => rx.test(x) && q[x] != null && String(q[x]).trim() !== '').sort()[0]; return k ? String(q[k]).trim() : ''; };
+    const sup = (f) => parseFloat(val(f, /^SUP/i).replace(',', '.')) || 0;
+    const mezcla = {};
+    usar.forEach(f => { const k = JSON.stringify(f.geometry.coordinates); (mezcla[k] = mezcla[k] || []).push(f); });
+    const grupos = {};
+    Object.values(mezcla).forEach(fs => {
+      const ha = turf.area(fs[0]) / 10000, tot = fs.reduce((a, f) => a + sup(f), 0);
+      fs.forEach(f => {
+        const especie = detalle ? val(f, /ESPE/i) : [...new Set(Object.keys(f.properties || {}).filter(k => /^especie/i.test(k)).sort().map(k => String(f.properties[k] || '').trim()).filter(Boolean))].join(' / ');
+        if (!especie) return;
+        const variedad = detalle ? val(f, /VARI/i) : '', anio = detalle ? val(f, /ANO|AGNO|PLANT/i).replace(/[^0-9]/g, '').substring(0, 4) : '';
+        const g = grupos[especie + '|' + variedad + '|' + anio] = grupos[especie + '|' + variedad + '|' + anio] || { especie, variedad, anio, arboles: 0, has: 0 };
+        g.has += ha * (fs.length < 2 ? 1 : fs.every(x => sup(x) > 0) ? sup(f) / tot : 1 / fs.length);
+        g.arboles += detalle ? (parseFloat(val(f, /ARBO/i)) || 0) : 0;
+      });
+    });
+    const lista = Object.values(grupos).sort((a, b) => b.has - a.has).map(g => ({ ...g, has: Math.round(g.has * 100) / 100, arboles: Math.round(g.arboles) }));
+    if (lista.length) {
+      salida.plantaciones = lista;
+      salida.fruticolaNota = 'Plantaciones declaradas con este mismo rol (' + fuenteF + ')' + (detalle ? '.' : ': trae especie y superficie; completa variedad, año y arboles.');
+    }
+  }
+  try { // 3) Poligono antiguo en ese lugar: primero las coordenadas del SII, si no el centro de un cuartel
+    const la = parseFloat(lat), lo = parseFloat(lon);
+    const delSII = Number.isFinite(la) && Number.isFinite(lo) && la < -17 && la > -56 && lo < -66 && lo > -76;
+    const punto = delSII ? [lo, la] : usar.length ? turf.pointOnFeature(usar[0]).geometry.coordinates : null;
+    if (punto) {
+      const j = await (await fetch(CIREN_BASE + '/IDEMINAGRI/PROPIEDADES_RURALES/MapServer/' + capa.id + '/query?geometry=' + punto.join(',') + '&geometryType=esriGeometryPoint&inSR=4326&spatialRel=esriSpatialRelIntersects&outFields=*&returnGeometry=true&outSR=4326&f=geojson')).json();
+      const f = (j.features || []).find(x => x && x.geometry && /^\d+-\d+$/.test(String((x.properties || {}).rol || '').trim()) && claveFonetica((x.properties || {}).desccomu) === claveFonetica(comuna));
+      if (f) salida.rolAnterior = { rol: String(f.properties.rol).trim(), superficieHa: (turf.area(f) / 10000).toFixed(2), segun: delSII ? 'las coordenadas del SII' : 'la ubicacion de sus plantaciones' };
+      debug.push({ paso:'rol-nuevo-poligono', segun: delSII ? 'SII' : 'frutales', punto, encontrado: salida.rolAnterior });
+    }
+  } catch (e) { debug.push({ paso:'rol-nuevo-poligono', error: e.message }); }
+  return salida;
+}
+
 const manejadorSuelos = async (req, res) => {
   const { rol, comuna, region, soloGeo } = Object.keys(req.body || {}).length ? req.body : (req.query || {});
   if (!rol || !comuna) return res.status(400).json({ ok:false, error:'Faltan rol y comuna' });
@@ -1221,11 +1296,14 @@ const manejadorSuelos = async (req, res) => {
       // ese catastro no esta al dia para todos los roles (p.ej. subdivisiones recientes).
       // Solo se informa el hecho verificable; el destino lo determina el SII.
       // (noAgricola se mantiene solo por compatibilidad con versiones anteriores del frontend.)
-      else return res.json({ ok:true, sinCatastroRural:true, noAgricola:true,
+      else {
+        const extra = soloGeo ? {} : await rolSinCatastro({ formasRol, comuna, capa, lat: (req.body || {}).lat || (req.query || {}).lat, lon: (req.body || {}).lon || (req.query || {}).lon, debug });
+        return res.json({ ok:true, sinCatastroRural:true, noAgricola:true, rolAnterior: extra.rolAnterior || null,
         mensaje:'El rol ' + rolLimpio + ' no figura en el catastro de propiedades rurales de CIREN (IDE Minagri), que es la misma base que usa SIT Rural. Esto no significa que el rol sea urbano ni que no sea agricola: el destino lo define el SII. Las clases y usos de suelo de este rol no se pueden calcular automaticamente; completalos a mano.',
-        superficieHa:'0', superficieSII:null, clases:{}, serie:'', usos:{}, plantaciones:null, fruticolaNota:'', capaFruticola:null,
+        superficieHa:'0', superficieSII:null, clases:{}, serie:'', usos:{}, plantaciones: extra.plantaciones || null, fruticolaNota: extra.fruticolaNota || '', capaFruticola:null,
         caracteristicas:{}, camposDominante:null, capacidadUso:'', notaClases:'', bbox:null, capaSueloId:null, capaPredioId:null, clasesSIIfiscal:null,
         fuente:'CIREN - IDE Minagri (referencial)', debug });
+      }
     }
 
     // Superficie SII registrada en el catastro (campo tipo "superfirea" del rol)
