@@ -71,7 +71,7 @@ function extraerJSON(texto) {
 }
 
 app.get('/', (req, res) => {
-  res.json({ status: 'ok', service: 'Farm Brokers Tasacion API v80 (roles nuevos)', simpleapi: !!SIMPLEAPI_KEY });
+  res.json({ status: 'ok', service: 'Farm Brokers Tasacion API v81 (respaldo CIREN)', simpleapi: !!SIMPLEAPI_KEY });
 });
 
 // ── RESPALDO DE TASACIONES EN DISCO PERSISTENTE ─────────────────────────────
@@ -933,11 +933,13 @@ async function consultarSimpleAPI(url, opts, debug, label) {
 }
 
 app.post('/buscar-rol', async (req, res) => {
-  const { rol, comuna } = req.body || {};
+  const { rol, comuna, region } = req.body || {};
   if (!rol || !comuna) return res.status(400).json({ ok: false, error: 'Faltan rol y comuna' });
-  if (!SIMPLEAPI_KEY) return res.json({ ok: false, error: 'Falta configurar SIMPLEAPI_KEY en Railway (Variables)' });
-
   const debug = [];
+  // Si SimpleAPI falla, se entrega al menos la ubicacion y la superficie medida del poligono de CIREN
+  const fallar = async (r) => res.json({ ...r, ok: false, respaldo: await respaldoCIREN(rol, comuna, region, debug), debug });
+  if (!SIMPLEAPI_KEY) return fallar({ error: 'Falta configurar SIMPLEAPI_KEY en Railway (Variables)' });
+
   const headers = { 'Authorization': SIMPLEAPI_KEY, 'Content-Type': 'application/json', 'Accept': 'application/json' };
   const rolLimpio = String(rol).trim();
   const comunaLimpia = String(comuna).trim();
@@ -975,22 +977,22 @@ app.post('/buscar-rol', async (req, res) => {
   for (let intento = 1; intento <= 2 && !resultado; intento++) {
     const r = await consultarSimpleAPI(URL, { method: 'POST', headers, body: bodyDirecto }, debug, 'POST directo (intento ' + intento + ')');
     if (r && r.__status === 200) { resultado = r; break; }
-    if (ultimo429(debug)) return res.json({ ok: false, mensaje: MENSAJE_429, debug });
+    if (ultimo429(debug)) return fallar({ mensaje: MENSAJE_429 });
     if (r && Array.isArray(r.data) && r.data.some(x => x.Comuna || x.comuna)) {
       listaComunas = r.data; cacheComunas.lista = listaComunas;
       break; // nos devolvio alternativas de comuna: pasamos a resolverla
     }
     if (r && (r.__status === 503 || /under construction/i.test(JSON.stringify(r)))) {
-      return res.json({ ok: false, mensaje: '🔧 El servicio de SimpleAPI esta caido en este momento (su servidor muestra "Site Under Construction"). No es un problema de tu plataforma ni de tu cuota. Reintenta en un rato, o usa los botones manuales Avaluo SII / Mapa SII.', debug });
+      return fallar({ mensaje: '🔧 El servicio de SimpleAPI esta caido en este momento (su servidor muestra "Site Under Construction"). No es un problema de tu plataforma ni de tu cuota. Reintenta en un rato, o usa los botones manuales Avaluo SII / Mapa SII.' });
     }
     if (esErrorComunas(r)) { await sleep(4000); continue; } // transitorio: esperar y reintentar
     if (sinConexionSII(debug)) { if (intento < 2) await sleep(4000); continue; } // SimpleAPI no alcanza al SII: un reintento
     if (r && r.__status === 401) {
       const cuerpo = JSON.stringify(r).toLowerCase();
       const esCuota = cuerpo.includes('l\u00edmite') || cuerpo.includes('limite');
-      return res.json({ ok: false, mensaje: esCuota
+      return fallar({ mensaje: esCuota
         ? 'SimpleAPI: limite de consultas alcanzado en tu plan (modulo Mapas). Espera unos minutos y reintenta; si persiste, revisa el saldo/plan de tu cuenta en simpleapi.cl. Mientras, usa los botones manuales Avaluo SII / Mapa SII.'
-        : 'SimpleAPI rechazo la API key (401). Revisa SIMPLEAPI_KEY en Railway.', debug });
+        : 'SimpleAPI rechazo la API key (401). Revisa SIMPLEAPI_KEY en Railway.' });
     }
     break; // otro tipo de error: no insistir por la misma via
   }
@@ -1026,7 +1028,7 @@ app.post('/buscar-rol', async (req, res) => {
       await sleep(2000);
       const r = await consultarSimpleAPI(URL, { method: 'POST', headers, body: JSON.stringify(b) }, debug, 'POST ' + JSON.stringify(b));
       if (r && r.__status === 200) { resultado = r; if (corregidoDe) resultado.__comunaCorregida = comunaNombre; break; }
-      if (ultimo429(debug)) return res.json({ ok: false, mensaje: MENSAJE_429, debug });
+      if (ultimo429(debug)) return fallar({ mensaje: MENSAJE_429 });
     }
   }
 
@@ -1037,7 +1039,7 @@ app.post('/buscar-rol', async (req, res) => {
       : sinConexionSII(debug)
         ? 'SimpleAPI no logra conectarse con el SII en este momento. La falla es de ese servicio, no de tu plataforma ni de tu cupo.'
         : 'Ninguna ruta respondio con datos. Revisa el detalle.';
-    return res.json({ ok: false, mensaje, debug });
+    return fallar({ mensaje });
   }
 
   // Mapeo flexible de campos (nombres reales confirmados de SimpleAPI Mapas)
@@ -1214,6 +1216,32 @@ async function rolSinCatastro({ formasRol, comuna, capa, lat, lon, debug }) {
     }
   } catch (e) { debug.push({ paso:'rol-nuevo-poligono', error: e.message }); }
   return salida;
+}
+
+// Respaldo de /buscar-rol: poligono(s) del rol en el catastro de CIREN. Exige que la comuna calce,
+// porque los numeros de rol se repiten entre comunas. No trae avaluo ni superficie del SII.
+async function respaldoCIREN(rol, comuna, region, debug) {
+  try {
+    const regionU = normU(region || '');
+    const capa = regionU && CAPAS_REGION.find(cr => cr.kw.some(k => regionU.includes(k)));
+    const m = String(rol).trim().match(/^0*(\d+)\s*[-–/ ]\s*0*(\d+)$/);
+    if (!capa || !m) return null;
+    const formas = [m[1] + '-' + m[2], m[1].padStart(5, '0') + '-' + m[2].padStart(5, '0')];
+    const url = CIREN_BASE + '/IDEMINAGRI/PROPIEDADES_RURALES/MapServer/' + capa.id + '/query?where=' +
+      encodeURIComponent('rol IN (' + formas.map(r => "'" + r + "'").join(',') + ')') + '&outFields=rol,desccomu&returnGeometry=true&outSR=4326&f=geojson';
+    const j = await (await fetch(url, { signal: AbortSignal.timeout(15000) })).json();
+    const fB = claveFonetica(comuna);
+    const propios = (j.features || []).filter(f => {
+      const c = (f.properties || {}).desccomu;
+      return f.geometry && (normU(c) === normU(comuna) || (fB.length >= 5 && claveFonetica(c) === fB));
+    });
+    debug.push({ label: 'respaldo-CIREN', encontrados: propios.length });
+    if (!propios.length) return null;
+    const areas = propios.map(f => turf.area(f) / 10000);
+    const mayor = propios[areas.indexOf(Math.max(...areas))];
+    const [lon, lat] = turf.pointOnFeature(mayor).geometry.coordinates;
+    return { lat: lat.toFixed(6), lon: lon.toFixed(6), superficieHa: Math.round(areas.reduce((a, b) => a + b, 0) * 100) / 100, poligonos: propios.length };
+  } catch (e) { debug.push({ label: 'respaldo-CIREN', error: e.message }); return null; }
 }
 
 const manejadorSuelos = async (req, res) => {
