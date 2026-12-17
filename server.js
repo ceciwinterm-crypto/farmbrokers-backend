@@ -71,7 +71,7 @@ function extraerJSON(texto) {
 }
 
 app.get('/', (req, res) => {
-  res.json({ status: 'ok', service: 'Farm Brokers Tasacion API v78 (aviso falla SimpleAPI)', simpleapi: !!SIMPLEAPI_KEY });
+  res.json({ status: 'ok', service: 'Farm Brokers Tasacion API v79 (plantaciones SIT Rural)', simpleapi: !!SIMPLEAPI_KEY });
 });
 
 // ── RESPALDO DE TASACIONES EN DISCO PERSISTENTE ─────────────────────────────
@@ -101,10 +101,12 @@ const FUENTES = [
   ['Google Maps', /maps\.googleapis\.com/i, 20000, true],
 ];
 const fuenteDe = (u) => FUENTES.find(([, re]) => re.test(u));
-// Corte temporal: si SIT Rural no contesta a tiempo, se omite por 5 minutos en vez de esperar una y
-// otra vez (antes "Suelos Auto" podia quedar pegado varios minutos). El resto del analisis sigue igual.
-const CORTE_MS = 5 * 60 * 1000;
-const cortes = {}; // fuente -> hora hasta la que se omite
+// Corte temporal POR CAPA: si una capa de SIT Rural no contesta a tiempo se omite solo esa capa por 10
+// minutos; las demas (plantaciones, clasificacion fiscal…) se siguen consultando. SIT Rural completo se
+// omite 2 minutos solo si falla su catalogo o 3 capas distintas seguidas.
+const cortes = {}; // 'SITRURAL' o 'SITRURAL|capa' -> hora hasta la que se omite
+let fallasSeguidasSit = 0;
+const capaDe = (u) => { const m = String(u).match(/[?&]typeName=([^&]+)/i); return m ? decodeURIComponent(m[1]) : ''; };
 const esperar = (ms) => new Promise((r) => setTimeout(r, ms));
 const reenviable = (b) => b == null || typeof b === 'string' || b instanceof URLSearchParams || Buffer.isBuffer(b);
 const fetchOriginal = global.fetch;
@@ -117,15 +119,21 @@ global.fetch = async function (url, opciones) {
   const f = fuenteDe(u);
   if (!f) return fetchOriginal(url, { ...o, signal: AbortSignal.timeout(o.timeoutMs || 45000) });
   const [nombre, , ms, reintentarEstado] = f;
-  if (cortes[nombre] > Date.now()) {
+  const capaSit = nombre === 'SITRURAL' ? capaDe(u) : '';
+  const claveCapa = 'SITRURAL|' + capaSit;
+  if (nombre === 'SITRURAL' && cortes.SITRURAL > Date.now()) {
     anotarFuente(nombre, 'no esta respondiendo: se omitio para no dejar la plataforma esperando. Reintenta en unos minutos');
-    throw new Error(`${nombre} no esta respondiendo (omitido por unos minutos)`);
+    throw new Error('SITRURAL no esta respondiendo (omitido por unos minutos)');
   }
+  if (capaSit && cortes[claveCapa] > Date.now()) throw new Error('la capa ' + capaSit + ' no esta respondiendo (omitida por unos minutos)');
+  // Una capa normal contesta en menos de 1 segundo; la capa completa de una comuna puede tardar mas
+  const limite = o.timeoutMs || (capaSit && !/maxFeatures=6000/.test(u) ? 15000 : ms);
   const intentos = reenviable(o.body) ? 2 : 1;
   let ultimoError = null;
   for (let i = 0; i < intentos; i++) {
     try {
-      const r = await fetchOriginal(url, { ...o, signal: AbortSignal.timeout(o.timeoutMs || ms) });
+      const r = await fetchOriginal(url, { ...o, signal: AbortSignal.timeout(limite) });
+      if (nombre === 'SITRURAL' && r.ok) fallasSeguidasSit = 0;
       const temporal = [429, 502, 503, 504].includes(r.status);
       if (!temporal || !reintentarEstado || i === intentos - 1) {
         if (temporal || r.status >= 500) anotarFuente(nombre, r.status === 429 ? 'limite de consultas alcanzado (error 429)' : `respondio con error ${r.status}`);
@@ -134,8 +142,9 @@ global.fetch = async function (url, opciones) {
     } catch (e) {
       ultimoError = e;
       if (nombre === 'SITRURAL' && /timeout|abort/i.test(String(e.name || e.message))) {
-        cortes[nombre] = Date.now() + CORTE_MS;
-        anotarFuente(nombre, 'no respondio a tiempo');
+        if (capaSit) { cortes[claveCapa] = Date.now() + 10 * 60 * 1000; fallasSeguidasSit += 1; }
+        if (!capaSit || fallasSeguidasSit >= 3) { cortes.SITRURAL = Date.now() + 2 * 60 * 1000; fallasSeguidasSit = 0; }
+        anotarFuente(nombre, capaSit ? 'una de sus capas no respondio a tiempo (' + (((cacheSitrural.capas || []).find(c => c.n === capaSit) || {}).t || capaSit) + ')' : 'no respondio a tiempo');
         throw e;
       }
     }
@@ -234,7 +243,7 @@ app.post('/correlativo', (req, res) => {
 // sin que la plataforma invente ninguna equivalencia.
 // Vacia el catalogo de SIT Rural guardado en memoria (para recargarlo sin reiniciar)
 app.post('/sitrural-recargar', (req, res) => {
-  cacheSitrural.capas = null; cacheSitrural.desde = 0; delete cortes.SITRURAL;
+  cacheSitrural.capas = null; cacheSitrural.desde = 0; Object.keys(cortes).forEach(k => delete cortes[k]);
   res.json({ ok: true, nota: 'Catalogo de SIT Rural vaciado: el proximo Suelos Auto lo descargara de nuevo.' });
 });
 
@@ -1465,6 +1474,7 @@ const manejadorSuelos = async (req, res) => {
         if (/AGROLOG|SERIE/.test(t)) p += 60;
         if (/APTITUD/.test(t)) p += 20;
         if (/USO|VEGET|CAT\.?/.test(t)) p -= 40;
+        if (/-desa:/i.test(x.n)) p -= 5; // espacio de pruebas de SIT Rural: solo si no hay otra igual
         return p;
       };
       const candidatasSit = (cacheSitrural.capas || [])
@@ -1710,19 +1720,44 @@ const manejadorSuelos = async (req, res) => {
         }
       }
 
+      // Respaldo si SIT Rural no entrega los frutales: el mismo catastro publicado en el servidor de CIREN.
+      // Trae el dibujo y la especie de cada cuartel, pero no variedad, año ni numero de arboles.
+      let notaRespaldoFrut = '', cirenSinFrutales = '';
+      const frutalesCIREN = async () => {
+        try {
+          const URL_F = CIREN_BASE + '/IDEMINAGRI/CATASTRO_FRUTICOLA/MapServer';
+          const jl = await (await fetch(URL_F + '?f=json')).json();
+          const capaF = (jl.layers || []).find(l => /PRODUCTORES FRUTICOLAS/.test(normU(l.name)) && capa.kw.some(k => normU(l.name).includes(normU(k))));
+          if (!capaF) { debug.push({ paso:'fruticola-ciren', nota:'sin capa de productores fruticolas para la region' }); return null; }
+          const jc = await (await fetch(URL_F + '/' + capaF.id + '/query?geometry=' + bbS.join(',') + '&geometryType=esriGeometryEnvelope&inSR=4326&spatialRel=esriSpatialRelIntersects&outFields=*&returnGeometry=true&outSR=4326&f=geojson')).json();
+          if (!jc || !Array.isArray(jc.features)) { debug.push({ paso:'fruticola-ciren', capa: capaF.name, error:'respuesta sin datos' }); return null; }
+          const feats = jc.features.filter(f => f && f.geometry).map(f => {
+            const esp = Object.keys(f.properties || {}).filter(k => /^especie/i.test(k)).sort().map(k => String(f.properties[k] || '').trim()).filter(Boolean);
+            return { ...f, properties: { descespe: [...new Set(esp)].join(' / ') } };
+          });
+          debug.push({ paso:'fruticola-ciren', capa: capaF.name, features: feats.length });
+          if (!feats.length) cirenSinFrutales = capaF.name.replace(/\s*\/\/\s*/g, ', ');
+          if (feats.length) notaRespaldoFrut = 'Plantaciones segun ' + capaF.name.replace(/\s*\/\/\s*/g, ', ') + ': trae especie y superficie. Variedad, año y numero de arboles ' + ((cacheSitrural.capas || []).length && !respCapaFrut ? 'no estan publicados en SIT Rural para esta comuna: completalos a mano.' : 'estan en SIT Rural, que no respondio: vuelve a apretar Suelos Auto en unos minutos para completarlos.');
+          return feats.length ? { features: feats } : null;
+        } catch (e) { debug.push({ paso:'fruticola-ciren', error: e.message }); return null; }
+      };
+
       // 6d) Catastro Fruticola CIREN (SIT Rural): cuarteles frutales dentro del predio
       try {
         // Se busca en el titulo Y en el nombre tecnico: algunas comunas publican la capa
         // sin titulo descriptivo, y antes esas quedaban fuera.
-        const capaFrut = (cacheSitrural.capas || []).find(x => /FRUT/i.test(x.t + ' ' + x.n) && esDeLaComuna(x));
+        const capaSitFrut = (cacheSitrural.capas || []).find(x => /FRUT/i.test(x.t + ' ' + x.n) && esDeLaComuna(x));
+        // Sin capa en SIT Rural (o con SIT Rural caido) se sigue igual, con el respaldo de CIREN
+        const capaFrut = capaSitFrut || { n: '', t: 'sin capa en SIT Rural' };
+        const sitCaido = !(cacheSitrural.capas || []).length;
         const otrasFrut = (cacheSitrural.capas || []).filter(x => /FRUT/i.test(x.t + ' ' + x.n)).slice(0, 6).map(x => x.n + ' | ' + x.t);
-        if (capaFrut) respCapaFrut = capaFrut.n;
+        if (capaSitFrut) respCapaFrut = capaSitFrut.n;
         debug.push({ paso:'fruticola-capa', comuna: comuna,
-          capa: capaFrut ? (capaFrut.n + ' | ' + capaFrut.t) : 'SIN CATASTRO FRUTICOLA PARA LA COMUNA',
-          capasFruticolasDisponibles: capaFrut ? undefined : otrasFrut });
+          capa: capaSitFrut ? (capaFrut.n + ' | ' + capaFrut.t) : sitCaido ? 'SIT RURAL SIN CATALOGO' : 'SIN CATASTRO FRUTICOLA PARA LA COMUNA',
+          capasFruticolasDisponibles: capaSitFrut ? undefined : otrasFrut });
         if (capaFrut) {
           let geomF = 'thegeom';
-          try {
+          if (capaSitFrut) try {
             const rdf = await fetch(SIT_WFS + '?service=WFS&version=1.0.0&request=DescribeFeatureType&typeName=' + encodeURIComponent(capaFrut.n));
             const xsdf = await rdf.text();
             const rxElF = /<xsd:element[^>]*name="([^"]+)"[^>]*type="([^"]+)"[^>]*>/g;
@@ -1744,7 +1779,7 @@ const manejadorSuelos = async (req, res) => {
             ['1.1 bbox lat-lon', baseF + '&version=1.1.0&srsName=EPSG:4326&bbox=' + [bbS[1], bbS[0], bbS[3], bbS[2], 'urn:x-ogc:def:crs:EPSG:4326'].join(',')],
           ];
           let jf = null;
-          for (const [etq, url] of intentosF) {
+          for (const [etq, url] of (capaSitFrut ? intentosF : [])) {
             const r = await traerJson(url, 'fruticola ' + capaFrut.t + ' | ' + etq);
             if (r && r.features && r.features.length) { jf = r; debug.push({ paso:'fruticola-metodo', funciono: etq, features: r.features.length }); break; }
           }
@@ -1754,7 +1789,7 @@ const manejadorSuelos = async (req, res) => {
           // este aplicando bien (capa en otra proyeccion, indice espacial ausente).
           // Se trae entonces la capa completa de la comuna, acotada, y el cruce con el
           // predio se hace aca con turf, que no depende del servidor.
-          if (!jf) {
+          if (!jf && capaSitFrut) {
             const rComp = await traerJson(SIT_WFS + '?service=WFS&request=GetFeature&typeName=' +
               encodeURIComponent(capaFrut.n) + '&outputFormat=application/json&version=1.0.0&srsName=EPSG:4326&maxFeatures=6000',
               'fruticola ' + capaFrut.t + ' | capa completa (cruce local)');
@@ -1786,13 +1821,15 @@ const manejadorSuelos = async (req, res) => {
             }
           }
 
+          if (!jf && !debug.some(x => x.paso === 'fruticola-cruce-local')) jf = await frutalesCIREN();
           if (!jf) {
             const dc = debug.find(x => x.paso === 'fruticola-cruce-local');
             respFruticolaNota = (dc && dc.enGradosComoElPredio === false)
               ? 'No se pudo cruzar el catastro fruticola: la capa de ' + comuna + ' viene en un sistema de coordenadas distinto al del predio. Revisa las plantaciones en el visor de SIT Rural e ingresalas manualmente.'
               : (dc && dc.enLaComuna > 0
                   ? 'Se revisaron los ' + dc.enLaComuna + ' cuarteles frutales catastrados en ' + comuna + ' y ninguno se ubica dentro de este predio: no registra plantaciones en el catastro fruticola CIREN. Si el predio tiene frutales, agregalos manualmente.'
-                  : 'La comuna no registra cuarteles en el catastro fruticola CIREN, o la capa no esta disponible. Si el predio tiene plantaciones, agregalas manualmente.');
+                  : cirenSinFrutales ? 'SIT Rural no entrego datos y el catastro de CIREN (' + cirenSinFrutales + ') no registra plantaciones en este predio. Si tiene frutales, agregalos manualmente.'
+                  : 'No se pudieron consultar las plantaciones: ni SIT Rural ni CIREN respondieron. Esto NO significa que el predio no tenga frutales. Vuelve a apretar Suelos Auto en unos minutos, o agregalas manualmente.');
             debug.push({ paso:'fruticola-sin-resultado', geometriaDetectada: geomF, avisoAlTasador: respFruticolaNota });
           }
           if (jf && jf.features && jf.features.length) {
@@ -1806,6 +1843,19 @@ const manejadorSuelos = async (req, res) => {
               const k = Object.keys(dp).find(x => /SUP/i.test(x) && String(dp[x]).trim() !== '');
               return (k ? parseFloat(String(dp[k]).replace(',', '.')) : 0) || 0;
             };
+            // Un cuartel con variedades mezcladas viene repetido (mismo dibujo, una fila por variedad): su superficie
+            // se reparte segun la superficie oficial de cada variedad; sin esto se contaba completa por cada una.
+            const claveDibujo = (f) => JSON.stringify((f.geometry || {}).coordinates || f.id || Math.random());
+            const mezcla = {};
+            for (const f of jf.features) { const k = claveDibujo(f); (mezcla[k] = mezcla[k] || []).push(haOficial(f)); }
+            const parteDe = (f) => {
+              const g = mezcla[claveDibujo(f)] || [];
+              if (g.length < 2) return 1;
+              const tot = g.reduce((a, b) => a + b, 0);
+              return tot > 0 && g.every(x => x > 0) ? haOficial(f) / tot : 1 / g.length;
+            };
+            const mezclados = Object.values(mezcla).filter(g => g.length > 1).length;
+            if (mezclados) debug.push({ paso:'fruticola-variedades-mezcladas', cuarteles: mezclados, nota:'La superficie de cada cuartel se repartio entre sus variedades.' });
             for (const f of jf.features) {
               let ha = 0;               // superficie del cuartel DENTRO del rol (recortada)
               let haCuartel = 0;        // superficie total del cuartel (para prorratear arboles)
@@ -1858,7 +1908,7 @@ const manejadorSuelos = async (req, res) => {
               const clave = especie + '|' + variedad + '|' + anio;
               if (!grupos[clave]) grupos[clave] = { especie, variedad, anio, arboles: 0, has: 0 };
               grupos[clave].arboles += arboles;
-              grupos[clave].has += ha;
+              grupos[clave].has += recortado ? ha * parteDe(f) : ha;
             }
             const haTotalRolCrudo = Object.values(grupos).reduce((a, g) => a + g.has, 0);
             // ── Tope de seguridad final ──────────────────────────────────────────
@@ -1886,6 +1936,7 @@ const manejadorSuelos = async (req, res) => {
               .map(p => ({ ...p, arboles: Math.round(p.arboles), has: Math.round(p.has * 100) / 100 }));
             if (plantaciones.length) {
               respPlantaciones = plantaciones;
+              if (notaRespaldoFrut) respFruticolaNota = notaRespaldoFrut;
               debug.push({ paso:'fruticola-ok', grupos: plantaciones.length, plantaciones });
             } else {
               // Buscar cuarteles COLINDANTES (a <250 m del predio): suelen ser de otro rol del mismo campo
